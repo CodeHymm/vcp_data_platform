@@ -4,7 +4,7 @@
 
 여러 공장의 설비·시스템에서 수집한 데이터를 공통 구조로 정리하고, 필요한 기업에 주기적으로 전달하는 웹 기반 데이터 플랫폼입니다. 데이터를 제공하는 공장과 이를 활용하는 공장·리포트 생성 고객 사이의 수집, 표준화, 보관, 구독 및 API 연계를 개발했습니다.
 
-공장별로 다른 원천 데이터를 **Avro 스키마 기반의 공통 메시지**로 변환해 처리하고, 외부 교환 시에는 **AAS 기반 데이터 모델**로 구성합니다. 고객은 API 가이드에 따라 수신 API를 구현하며, 플랫폼은 구독 조건에 맞춰 데이터를 준비한 뒤 **MSK·SNS·SQS·Lambda**를 거쳐 고객 API로 전달합니다. 이 데이터를 DPP·PCF 정보 구성과 탄소배출 리포트 분석에 활용합니다.
+공장별로 다른 원천 데이터를 **Avro 스키마 기반의 공통 메시지**로 변환해 처리하고, 외부 교환 시에는 **AAS 기반 데이터 모델**로 구성합니다. 고객은 API 가이드에 따라 수신 API를 구현하며, 플랫폼은 **MSK**로 수집한 데이터를 **Flink**에서 정제해 **S3**에 보관하고, 구독 조건에 맞춰 준비한 데이터를 **SNS·SQS·Lambda**를 거쳐 고객 API로 전달합니다. 이 데이터를 DPP·PCF 정보 구성과 탄소배출 리포트 분석에 활용합니다.
 
 
 ## 프로젝트 배경
@@ -26,24 +26,24 @@ flowchart TD
     subgraph SOURCE["공장 데이터 수집"]
         FACTORY["여러 공장의 설비·시스템"]
         AGENT["수집 Agent"]
-        NORMALIZE["공통 필드 매핑·Avro 변환"]
+        NORMALIZE["공통 필드 매핑·Avro 변환 · 스키마 버전 정보 포함"]
         FACTORY -->|OPC UA| AGENT
         AGENT --> NORMALIZE
     end
 
     subgraph PLATFORM["VCP-X 데이터 처리"]
+        SCHEMA["관리 DB · 고객별 Avro 스키마 버전"]
         INGEST["Amazon MSK · 수집 이벤트"]
-        PROCESS["ETL·스트림·배치 처리"]
-        STORAGE["Amazon S3 · 고객·공장별 보관"]
+        FLINK["Apache Flink · 실시간 정제"]
+        RAW["Amazon S3 · 원본 데이터"]
+        STORAGE["Amazon S3 · 정제 데이터 · 고객·공장별 보관"]
         SEARCH["Elasticsearch · 전송 로그·트레이스 분석"]
         AAS["AAS 모델 구성 · DPP·PCF 활용 데이터"]
-        EXCHANGE["Amazon MSK · 데이터 교환 이벤트"]
-        INGEST --> PROCESS
-        PROCESS --> STORAGE
-        PROCESS -. 전송 로그 .-> SEARCH
-        PROCESS --> AAS
+        INGEST --> FLINK
+        FLINK --> RAW
+        FLINK --> STORAGE
+        FLINK -. 전송 로그 .-> SEARCH
         STORAGE -->|보관 데이터 활용| AAS
-        AAS --> EXCHANGE
     end
 
     subgraph SUBSCRIPTION["고객 구독 관리"]
@@ -57,29 +57,30 @@ flowchart TD
     end
 
     subgraph DELIVERY["고객 API 전달"]
-        DISPATCH["전달 처리 서비스"]
         SNS["Amazon SNS"]
         SQS["Amazon SQS"]
         LAMBDA["AWS Lambda"]
         RECEIVER["고객 수신 API"]
-        DISPATCH --> SNS
         SNS --> SQS
         SQS -->|이벤트 소스 연동| LAMBDA
         LAMBDA -->|HTTP API 호출| RECEIVER
     end
 
+    SCHEMA -. 고객별 스키마 버전 조회 .-> AGENT
     NORMALIZE --> INGEST
     JOB -->|대상·기간에 맞는 데이터 준비| AAS
-    EXCHANGE --> DISPATCH
+    AAS -->|전달 이벤트 발행| SNS
     AGENT -. 전송 로그 .-> SEARCH
     LAMBDA -. 전송 로그 .-> SEARCH
     AGENT -. 상태·버전 .-> HEALTH
     RECEIVER -. 수신·콜백 상태 .-> HEALTH
 ```
 
-- 수집 이벤트와 데이터 교환 이벤트는 MSK의 역할을 구분해 표현한 것으로, 별도 클러스터를 의미하지 않습니다.
-- `공통 필드 매핑·Avro 변환`, `구독 작업 실행`, `전달 처리 서비스`는 논리적인 처리 역할입니다. Agent와 플랫폼 사이의 배치 위치나 실제 서비스 수를 나타내지 않습니다.
-- 전달 구간은 MSK 이벤트를 소비하는 처리 계층과 SNS·SQS·Lambda를 연결한 논리 구조로 표현했습니다. 구독 주기는 플랫폼의 작업 실행 계층이 관리하며, SNS·SQS는 준비된 전달 작업을 비동기로 연결합니다.
+- 데이터는 `OPC UA → Agent → MSK → Flink → S3 → SNS → SQS → Lambda → 고객 수신 API` 순서로 흐릅니다.
+- Agent는 관리 DB에서 해당 고객의 Avro 스키마 버전을 조회하고, 그 버전의 스키마 파일(`.avsc`)로 데이터를 변환합니다. 메시지에 스키마 버전 정보를 함께 담아 보내므로, Flink는 처리 중 DB를 조회하지 않고 메시지의 정보로 데이터를 읽습니다.
+- Flink는 MSK의 수집 이벤트를 실시간으로 정제하고, 원본 데이터와 정제 데이터를 각각 S3에 저장합니다. 그림은 실시간 처리 경로를 기준으로 그렸으며, Airflow 기반 배치 처리는 아래 6번 항목에서 설명합니다.
+- `공통 필드 매핑·Avro 변환`과 `구독 작업 실행`은 논리적인 처리 역할입니다. 실제 서비스 수나 배치 위치를 나타내지 않습니다.
+- 전달 구간은 S3에 보관된 데이터를 구독 조건에 맞춰 준비한 뒤 SNS·SQS·Lambda로 연결한 구조입니다. 구독 주기는 플랫폼의 작업 실행 계층이 관리하며, SNS·SQS는 준비된 전달 작업을 비동기로 연결합니다.
 - 점선은 전송 로그와 상태 정보의 논리적 연결입니다. Elasticsearch는 구간별 전송 로그·트레이스 분석에, Airflow DAG는 발행자·구독자 상태 점검과 감지 후 알림·상태 갱신에 활용했습니다.
 
 ## 주요 기능과 개발 내용
@@ -138,6 +139,19 @@ flowchart TD
 
 </details>
 
+**고객별 스키마 버전 관리**
+
+스키마 레지스트리를 따로 두지 않고, 스키마 파일(`.avsc`)과 DB로 버전을 관리했습니다. 공장마다 시스템을 변경하는 시점이 달라 모든 고객에게 같은 버전을 한 번에 적용하기 어려웠기 때문에, 고객별로 적용할 스키마 버전을 DB에 저장했습니다.
+
+| 단계 | 처리 내용 |
+| --- | --- |
+| 버전 조회 | Agent가 관리 DB에서 해당 고객의 Avro 스키마 버전을 조회 |
+| 변환 | 조회한 버전의 스키마 파일(`.avsc`)로 데이터를 Avro 형식으로 변환 |
+| 전송 | 메시지에 스키마 버전 정보를 포함해 MSK로 전송 |
+| 처리 | Flink가 메시지에 담긴 정보로 데이터를 읽고 정제 (DB 조회 없음) |
+
+버전 정보를 메시지에 담아 보내면 Flink가 메시지마다 외부 저장소를 조회하지 않아도 되고, 고객의 스키마 버전을 바꿀 때도 DB의 값만 변경하면 이후 메시지부터 새 버전이 적용됩니다.
+
 ### 3. AAS 기반 데이터 모델링과 기업 간 교환
 
 플랫폼 내부에서 처리한 제조 데이터를 외부 기업이 자산·제품의 맥락과 함께 이해할 수 있도록 AAS(Asset Administration Shell) 기반으로 모델링하고 파싱하는 기능을 구현했습니다.
@@ -161,7 +175,7 @@ sequenceDiagram
     participant Customer as 데이터 수요 고객
     participant Platform as VCP-X 웹·API
     participant Job as 구독 작업·데이터 처리
-    participant Delivery as MSK·SNS·SQS·Lambda
+    participant Delivery as SNS·SQS·Lambda
     participant Receiver as 고객 수신 API
 
     Platform-->>Customer: 데이터 수신 API 가이드 제공
@@ -171,8 +185,8 @@ sequenceDiagram
     Platform-->>Customer: 구독 설정 결과
 
     loop 구독 주기마다
-        Job->>Job: 대상·기간에 맞는 데이터 준비 및 AAS 구성
-        Job->>Delivery: 데이터 교환 이벤트 발행
+        Job->>Job: S3 보관 데이터에서 대상·기간에 맞는 데이터 준비 및 AAS 구성
+        Job->>Delivery: 전달 이벤트 발행
         Note over Delivery: 메시지 처리 후 Lambda에서 API 호출
         Delivery->>Receiver: 구독 데이터 전송
         Receiver-->>Delivery: 수신 처리 결과
@@ -183,9 +197,7 @@ sequenceDiagram
 
 | 구성요소 | 담당 역할 |
 | --- | --- |
-| 구독 관리·작업 실행 | 고객의 요청 조건과 주기에 따라 전달할 데이터 준비 |
-| Amazon MSK | 플랫폼 내부 데이터 교환 이벤트 전달 |
-| 전달 처리 서비스 | MSK 이벤트를 소비하고 SNS 전달 이벤트 발행 |
+| 구독 관리·작업 실행 | 고객의 요청 조건과 주기에 따라 S3 보관 데이터에서 전달할 데이터를 준비하고 전달 이벤트 발행 |
 | Amazon SNS | 전달 이벤트를 구독된 SQS로 전파 |
 | Amazon SQS | Lambda가 처리할 전달 작업 보관 |
 | AWS Lambda | 전달 작업을 처리하고 고객 수신 API 호출 |
@@ -197,17 +209,18 @@ sequenceDiagram
 
 ### 5. 고객·공장별 데이터 보관과 검색
 
-제조 데이터를 Amazon S3에 보관하고, 데이터 제공 고객·공장 단위로 구분해 관리했습니다. Elasticsearch에는 전송 구간별 로그와 추적 정보를 저장·검색할 수 있도록 구성해 데이터 전달 이력과 중단 지점을 확인했습니다.
+Flink에서 처리한 제조 데이터를 Amazon S3에 보관하고, 데이터 제공 고객·공장 단위로 구분해 관리했습니다. 정제 규칙이 바뀌었을 때 다시 처리할 수 있도록 원본 데이터와 정제 데이터를 나누어 저장했습니다. Elasticsearch에는 전송 구간별 로그와 추적 정보를 저장·검색할 수 있도록 구성해 데이터 전달 이력과 중단 지점을 확인했습니다.
 
 아래는 고객과 공장을 구분하는 S3 객체 경로의 예시입니다.
 
 ```text
-s3://example-vcp-x-data/company-a/factory-01/date=2026-01-01/...
-s3://example-vcp-x-data/company-a/factory-02/date=2026-01-01/...
-s3://example-vcp-x-data/company-b/factory-01/date=2026-01-01/...
+s3://example-vcp-x-data/raw/company-a/factory-01/date=2026-01-01/...
+s3://example-vcp-x-data/curated/company-a/factory-01/date=2026-01-01/...
+s3://example-vcp-x-data/curated/company-a/factory-02/date=2026-01-01/...
+s3://example-vcp-x-data/curated/company-b/factory-01/date=2026-01-01/...
 ```
 
-예시의 `company-*`는 데이터 제공 기업을 의미합니다. 실제 버킷 수, 객체 경로, 보관 형식 및 접근 제어 정책은 운영 구성에 따라 달라집니다.
+예시의 `raw`와 `curated`는 원본 데이터와 정제 데이터를, `company-*`는 데이터 제공 기업을 의미합니다. 실제 버킷 수, 객체 경로, 보관 형식 및 접근 제어 정책은 운영 구성에 따라 달라집니다.
 
 **Elasticsearch 기반 전송 로그·트레이스 관리**
 
@@ -223,7 +236,7 @@ s3://example-vcp-x-data/company-b/factory-01/date=2026-01-01/...
 
 수집 데이터를 실시간으로 가공하는 흐름과 배치로 처리하는 흐름을 구성했습니다.
 
-- **Apache Flink:** 실시간 스트림 데이터 처리
+- **Apache Flink:** MSK 수집 이벤트의 실시간 정제, 원본·정제 데이터의 S3 적재
 - **Apache Airflow:** 배치 워크플로우와 ETL 처리 순서 구성
 - **Python·Kafka:** 이벤트 처리 및 모니터링
 - **DPP·PCF 데이터 구성:** 수집·가공한 제조 정보를 목적에 맞게 구성하고 기업 간 교환에 활용
@@ -275,10 +288,10 @@ LLM은 리포트의 해석과 설명 생성에 활용하고, 분석에 필요한
 | 데이터 처리·AI | Python | 데이터 가공, 배치 처리, 리포트 분석·AI Agent |
 | 설비 연동 | OPC UA | 공장 설비·시스템 데이터 수집 |
 | 데이터 표현 | Apache Avro, AAS | 내부 공통 스키마 및 자산 기반 교환 모델 |
-| 메시징 | Apache Kafka, Amazon MSK | 수집·교환 이벤트 스트리밍 |
-| 스트림·배치 | Apache Flink, Apache Airflow | 실시간 처리, 배치 워크플로우 및 발행자·구독자 상태 점검 |
+| 메시징 | Apache Kafka, Amazon MSK | 수집 이벤트 스트리밍 |
+| 스트림·배치 | Apache Flink, Apache Airflow | 실시간 정제, 배치 워크플로우 및 발행자·구독자 상태 점검 |
 | 고객 전달 | Amazon SNS, Amazon SQS, AWS Lambda | 비동기 작업 전달 및 고객 API 호출 |
-| 저장·검색 | Amazon S3, Elasticsearch, PostgreSQL | 제조 데이터 보관, 전송 로그·트레이스 검색 및 서비스 데이터 모델 |
+| 저장·검색 | Amazon S3, Elasticsearch, PostgreSQL | 원본·정제 제조 데이터 보관, 전송 로그·트레이스 검색 및 서비스 데이터 모델 |
 | 서비스 연계 | Redis, Jedis | 데이터 교환 기능과 서비스 간 연계 |
 | 인증·인가 | Keycloak | 사용자 인증과 접근 권한 관리 |
 | AI 워크플로우 | Amazon Bedrock, LangGraph | 리포트 분석, Tool Calling 기반 외부 데이터 활용 |
@@ -293,7 +306,7 @@ LLM은 리포트의 해석과 설명 생성에 활용하고, 분석에 필요한
    Avro는 공통 이벤트 구조와 직렬화를, AAS는 자산·제품 맥락을 포함한 정보 모델을 담당하도록 구성했습니다.
 
 3. **데이터 수집과 고객 전달의 비동기 연결**  
-   MSK를 중심으로 데이터 처리 흐름을 연결하고, SNS·SQS·Lambda를 이용해 고객 API 호출 구간을 분리했습니다.
+   수집 구간은 MSK와 Flink로 연결해 S3까지 적재하고, 고객 API 호출 구간은 SNS·SQS·Lambda로 분리했습니다.
 
 4. **고객 구독 조건에 따른 데이터 제공**  
    데이터가 들어오는 시점과 고객이 요청한 전달 주기를 구분해, 필요한 데이터를 준비하고 정기적으로 제공하는 흐름을 구성했습니다.
