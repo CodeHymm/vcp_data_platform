@@ -11,7 +11,7 @@
 
 같은 제조 데이터라도 공장마다 필드명, 자료형, 단위와 제공 방식이 달랐습니다. 수요 기업이 공장별 형식을 직접 해석해야 하는 구조에서는 데이터 제공처나 활용 서비스가 추가될 때마다 개별 연동이 필요했습니다.
 
-VCP-X에서는 공장과 고객 사이에 공통 데이터 처리 계층을 두었습니다.
+공장과 고객 사이에 공통 데이터 처리 계층을 두었습니다.
 
 - **데이터 제공 공장:** Agent를 통해 설비 데이터를 수집하고 플랫폼으로 전송합니다.
 - **ETL:** 공장별 데이터를 표준화하고, 보관·가공한 뒤 구독 조건에 맞게 제공합니다.
@@ -31,7 +31,7 @@ flowchart TD
         AGENT --> NORMALIZE
     end
 
-    subgraph PLATFORM["VCP-X 데이터 처리"]
+    subgraph PLATFORM["데이터 처리"]
         SCHEMA["관리 DB · 고객별 Avro 스키마 버전"]
         INGEST["Amazon MSK · 수집 이벤트"]
         FLINK["Apache Flink · 실시간 정제"]
@@ -48,7 +48,7 @@ flowchart TD
 
     subgraph SUBSCRIPTION["고객 구독 관리"]
         REQUEST["고객 데이터 요청"]
-        API["VCP-X 웹서비스·REST API"]
+        API["웹서비스·REST API"]
         JOB["구독 조건·주기에 따른 작업 실행"]
         HEALTH["Airflow DAG · 상태 점검·알림·갱신"]
         REQUEST --> API
@@ -168,12 +168,12 @@ AAS 구성은 내부 필드를 단순히 이름만 바꾸는 작업이 아니라
 
 ### 4. 데이터 구독과 주기적 API 전달
 
-고객은 필요한 데이터를 요청하고 수신 주기를 지정합니다. 플랫폼에서 제공하는 API 가이드를 바탕으로 고객이 수신 API를 준비하면, VCP-X가 정해진 주기에 해당 API를 호출해 데이터를 전달합니다.
+고객은 필요한 데이터를 요청하고 수신 주기를 지정합니다. 플랫폼에서 제공하는 API 가이드를 바탕으로 고객이 수신 API를 준비하면, 정해진 주기에 해당 API를 호출해 데이터를 전달합니다.
 
 ```mermaid
 sequenceDiagram
     participant Customer as 데이터 수요 고객
-    participant Platform as VCP-X 웹·API
+    participant Platform as 웹·API
     participant Job as 구독 작업·데이터 처리
     participant Delivery as SNS·SQS·Lambda
     participant Receiver as 고객 수신 API
@@ -203,7 +203,7 @@ sequenceDiagram
 | AWS Lambda | 전달 작업을 처리하고 고객 수신 API 호출 |
 | 고객 수신 API | 전달 데이터를 받아 고객 시스템에서 활용 |
 
-이때 **VCP-X의 고객 데이터 구독**과 **SNS의 메시지 구독**은 별개입니다. 고객의 데이터 대상·주기는 플랫폼에서 관리하고, SNS 구독은 전달 이벤트를 연결하는 인프라 구성입니다.
+이때 **고객 데이터 구독**과 **SNS의 메시지 구독**은 별개입니다. 고객의 데이터 대상·주기는 플랫폼에서 관리하고, SNS 구독은 전달 이벤트를 연결하는 인프라 구성입니다.
 
 고객별 API 가이드에는 데이터 구조, 필드 의미, 인증 방식과 수신 응답 규격이 필요합니다. 재전송에 대비한 식별자·중복 처리 방식 등 세부 계약은 실제 연동 규격에 맞춰 정의합니다. 이 문서에서는 특정 인증 방식이나 재시도 정책을 운영 구현으로 가정하지 않습니다.
 
@@ -214,10 +214,10 @@ Flink에서 처리한 제조 데이터를 Amazon S3에 보관하고, 데이터 �
 아래는 고객과 공장을 구분하는 S3 객체 경로의 예시입니다.
 
 ```text
-s3://example-vcp-x-data/raw/company-a/factory-01/date=2026-01-01/...
-s3://example-vcp-x-data/curated/company-a/factory-01/date=2026-01-01/...
-s3://example-vcp-x-data/curated/company-a/factory-02/date=2026-01-01/...
-s3://example-vcp-x-data/curated/company-b/factory-01/date=2026-01-01/...
+s3://example-vcp-data/raw/company-a/factory-01/date=2026-01-01/...
+s3://example-vcp-data/curated/company-a/factory-01/date=2026-01-01/...
+s3://example-vcp-data/curated/company-a/factory-02/date=2026-01-01/...
+s3://example-vcp-data/curated/company-b/factory-01/date=2026-01-01/...
 ```
 
 예시의 `raw`와 `curated`는 원본 데이터와 정제 데이터를, `company-*`는 데이터 제공 기업을 의미합니다. 실제 버킷 수, 객체 경로, 보관 형식 및 접근 제어 정책은 운영 구성에 따라 달라집니다.
@@ -270,7 +270,7 @@ LLM은 리포트의 해석과 설명 생성에 활용하고, 분석에 필요한
 
 데이터 플랫폼의 수집·처리 기능뿐 아니라 사용자가 접근하는 웹서비스와 운영 환경도 함께 개발했습니다.
 
-- React·Node.js 기반 VCP-X 웹서비스 및 RESTful API 개발
+- React·Node.js 기반 웹서비스 및 RESTful API 개발
 - Keycloak 기반 사용자 인증·인가 체계 구축
 - PostgreSQL 데이터 모델 설계와 API 개발
 - Redis·Jedis를 이용한 데이터 교환 처리와 서비스 간 데이터 연계
